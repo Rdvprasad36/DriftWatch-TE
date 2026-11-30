@@ -134,6 +134,16 @@ class TestWeeklyWorkflow:
         lock_file.write_text(json.dumps({"frozen": True, "entries": {}}), encoding="utf-8")
         assert is_suites_frozen(suites_dir) is True
 
+    def test_repository_suites_are_frozen_and_valid(self) -> None:
+        """The checked-in suite lock must be frozen and match the current suite contents."""
+        from driftwatch.suites.integrity import verify_suites
+
+        result = verify_suites(Path("suites"))
+
+        assert result.frozen
+        assert result.passed
+        assert not result.unlocked
+
     def test_weekly_hf_upload_mandatory_for_study_weeks(self) -> None:
         """Hugging Face upload is mandatory during study weeks."""
         wf = _load_workflow("weekly.yml")
