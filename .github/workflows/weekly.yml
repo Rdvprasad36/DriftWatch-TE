@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       week:
-        description: "ISO week date (e.g. 2026-11-09). Defaults to current UTC date."
+        description: "ISO week date (e.g. 2026-11-09). Defaults to the current week's Monday in UTC."
         required: false
         default: ""
         type: string
@@ -78,15 +78,16 @@ jobs:
           python - << 'EOF'
           import os
           import sys
-          from datetime import UTC, datetime
+          from datetime import UTC, datetime, timedelta
           from driftwatch.config import load_study_config
 
           config = load_study_config()
           start_date = config.study_start_date
-          now_utc = datetime.now(UTC).strftime("%Y-%m-%d")
+          today_utc = datetime.now(UTC).date()
+          monday = today_utc - timedelta(days=today_utc.weekday())
 
           input_week = "${{ inputs.week }}".strip()
-          week = input_week if input_week else now_utc
+          week = input_week if input_week else monday.isoformat()
 
           dry_run = "${{ inputs.dry_run }}".lower() == "true"
           is_before_start = week < start_date

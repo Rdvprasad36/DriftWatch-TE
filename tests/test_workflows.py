@@ -82,6 +82,19 @@ class TestWeeklyWorkflow:
         cron_expr = schedules[0]["cron"]
         assert "1" in cron_expr.split()[-1]
 
+    def test_weekly_dispatch_defaults_to_monday(self) -> None:
+        """Manual recovery runs must default to the current study week's Monday."""
+        wf = _load_workflow("weekly.yml")
+        gate_step = next(
+            step
+            for step in wf["jobs"]["preflight"]["steps"]
+            if step.get("name") == "Check Study Schedule Gate"
+        )
+        gate_script = gate_step["run"]
+        assert "today_utc = datetime.now(UTC).date()" in gate_script
+        assert "monday = today_utc - timedelta(days=today_utc.weekday())" in gate_script
+        assert "week = input_week if input_week else monday.isoformat()" in gate_script
+
     def test_weekly_has_model_matrix(self) -> None:
         """weekly.yml must shard runs across models via matrix (architecture.md §6)."""
         wf = _load_workflow("weekly.yml")
