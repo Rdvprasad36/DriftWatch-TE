@@ -233,6 +233,10 @@ jobs:
               echo "Evaluation succeeded on attempt $attempt"
               break
             fi
+            if [ -s "weekly/${{ env.WEEK }}/trials.ndjson" ]; then
+              echo "Evaluation produced a partial bundle; preserving it without rerunning the suite."
+              exit 1
+            fi
             if [ $attempt -lt $max_attempts ]; then
               delay=$((30 * (2 ** (attempt - 1))))
               echo "Evaluation attempt $attempt failed, retrying in ${delay}s..."
@@ -245,10 +249,12 @@ jobs:
 
       - name: Upload model bundle artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: bundle-${{ matrix.model }}
           path: weekly/${{ env.WEEK }}/
           retention-days: 7
+          if-no-files-found: warn
 
   evaluate-local:
     name: Evaluate local (Pinned Reference via Ollama)
@@ -346,10 +352,12 @@ jobs:
 
       - name: Upload local bundle artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: bundle-local
           path: weekly/${{ env.WEEK }}/
           retention-days: 7
+          if-no-files-found: warn
 
   finalize:
     name: Finalize, Summarize & Report
@@ -386,10 +394,65 @@ jobs:
           path: downloaded-artifacts/
 
       - name: Merge results into weekly run directory
+        id: merge-results
+        if: always()
         run: |
           mkdir -p "weekly/${{ env.WEEK }}"
-          find downloaded-artifacts/ -type f -exec cp -u {} "weekly/${{ env.WEEK }}/" \;
+          output="weekly/${{ env.WEEK }}/trials.ndjson"
+          : > "$output"
+          for bundle_dir in downloaded-artifacts/bundle-*; do
+            [ -d "$bundle_dir" ] || continue
+            source_file="$bundle_dir/trials.ndjson"
+            if [ ! -f "$source_file" ]; then
+              source_file="$bundle_dir/trials.ndjson.staging"
+            fi
+            if [ -f "$source_file" ]; then
+              cat "$source_file" >> "$output"
+            fi
+          done
+          if [ ! -s "$output" ]; then
+            echo "has_records=false" >> "$GITHUB_OUTPUT"
+            echo "ERROR: No trial records were uploaded by any evaluation job."
+            exit 1
+          fi
+          echo "has_records=true" >> "$GITHUB_OUTPUT"
+          python - << 'EOF'
+          import json
+          from pathlib import Path
+
+          incomplete_models = []
+          for bundle_dir in sorted(Path("downloaded-artifacts").glob("bundle-*")):
+              if (bundle_dir / "trials.ndjson.staging").is_file() and not (
+                  bundle_dir / "trials.ndjson"
+              ).is_file():
+                  incomplete_models.append(bundle_dir.name.removeprefix("bundle-"))
+          if incomplete_models:
+              Path("weekly/${{ env.WEEK }}/incomplete_models.json").write_text(
+                  json.dumps(incomplete_models), encoding="utf-8"
+              )
+
+          results = []
+          for canary_file in sorted(Path("downloaded-artifacts").glob("bundle-*/canary.json")):
+              data = json.loads(canary_file.read_text(encoding="utf-8"))
+              results.extend(data.get("results", []))
+          if results:
+              output = Path("weekly/${{ env.WEEK }}")
+              (output / "canary.json").write_text(
+                  json.dumps({"week": "${{ env.WEEK }}", "results": results}, indent=2),
+                  encoding="utf-8",
+              )
+          EOF
           ls -la "weekly/${{ env.WEEK }}/"
+
+      - name: Report evaluation with no trial data
+        if: always() && steps.merge-results.outputs.has_records == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="[Incomplete Evaluation] Week ${WEEK}: no trial records"
+          body="Weekly evaluation for \`${WEEK}\` produced no trial records. The run did not publish an empty bundle; inspect the failed evaluation jobs and rerun the week after resolving the failure."
+          gh issue create --title "$title" --body "$body" --label "bug" \
+            || echo "Issue creation skipped or already logged."
 
       - name: Finalize Parquet bundle
         run: |
@@ -480,30 +543,49 @@ jobs:
               if not m_info or m_info.get("total_trials", 0) == 0:
                   missing_models.append(alias)
 
-          if missing_models:
-              print(f"COMPLETENESS ALERT: Model(s) with 0 completed trials for week {week}: {missing_models}")
+          errored_models = {
+              slice_key.split("|", 1)[0]
+              for slice_key, stats in summary.get("slices", {}).items()
+              if stats.get("error_rate", 0) > 0
+          }
+          partial_models_path = Path(f"weekly/{week}/incomplete_models.json")
+          partial_models = (
+              json.loads(partial_models_path.read_text(encoding="utf-8"))
+              if partial_models_path.is_file()
+              else []
+          )
+          incomplete_models = sorted(set(missing_models) | errored_models | set(partial_models))
+
+          if incomplete_models:
+              print(
+                  f"COMPLETENESS ALERT: Model(s) with missing or failed trials for week "
+                  f"{week}: {incomplete_models}"
+              )
               summary["complete"] = False
               summary["status"] = "incomplete"
-              summary["incomplete_models"] = missing_models
+              summary["incomplete_models"] = incomplete_models
               summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
               if meta_path.is_file():
                   meta = json.loads(meta_path.read_text(encoding="utf-8"))
                   meta["complete"] = False
                   meta["status"] = "incomplete"
-                  meta["incomplete_models"] = missing_models
+                  meta["incomplete_models"] = incomplete_models
                   meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
               # Update index.json so incomplete week is marked incomplete and not published as complete
               update_summary_index(Path("results/summary"))
 
               # Open GitHub issue
-              title = f"[Incomplete Evaluation] Week {week}: 0 trials for {', '.join(missing_models)}"
+              title = (
+                  f"[Incomplete Evaluation] Week {week}: missing or failed trials for "
+                  f"{', '.join(incomplete_models)}"
+              )
               body = (
                   f"### Completeness Gate Failure\n\n"
                   f"Weekly evaluation run for `{week}` is **incomplete**.\n\n"
-                  f"The following configured models had 0 completed trials:\n"
-                  + "\n".join(f"- `{m}`" for m in missing_models)
+                  f"The following configured models had missing or failed trials:\n"
+                  + "\n".join(f"- `{m}`" for m in incomplete_models)
                   + f"\n\n**Actions taken:**\n"
                   f"- Metadata in `weekly/{week}/meta.json` and summary in `results/summary/weekly/{week}.json` marked as `complete: false`.\n"
                   f"- Week is excluded from complete published runs in `results/summary/index.json`."

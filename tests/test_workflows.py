@@ -175,6 +175,56 @@ class TestWeeklyWorkflow:
         step_names = [s.get("name", "") for s in finalize_steps]
         assert any("Completeness Gate" in name for name in step_names)
 
+    def test_weekly_preserves_partial_model_results(self) -> None:
+        """Failed or timed-out model jobs still contribute records to an incomplete bundle."""
+        wf = _load_workflow("weekly.yml")
+        for job_name in ("evaluate-hosted", "evaluate-local"):
+            upload_step = next(
+                step
+                for step in wf["jobs"][job_name]["steps"]
+                if step.get("name", "").startswith("Upload ")
+            )
+            assert upload_step.get("if") == "always()"
+            assert upload_step.get("with", {}).get("if-no-files-found") == "warn"
+
+        hosted_steps = wf["jobs"]["evaluate-hosted"]["steps"]
+        evaluation_step = next(
+            step for step in hosted_steps if step.get("name") == "Run evaluation trials with retry"
+        )
+        assert "trials.ndjson" in evaluation_step["run"]
+        assert "preserving it without rerunning the suite" in evaluation_step["run"]
+
+        finalize_steps = wf["jobs"]["finalize"]["steps"]
+        merge_step = next(
+            step
+            for step in finalize_steps
+            if step.get("name") == "Merge results into weekly run directory"
+        )
+        assert merge_step.get("id") == "merge-results"
+        assert merge_step.get("if") == "always()"
+        assert '"has_records=false" >> "$GITHUB_OUTPUT"' in merge_step["run"]
+        assert "trials.ndjson.staging" in merge_step["run"]
+        assert "incomplete_models.json" in merge_step["run"]
+        assert 'cat "$source_file" >> "$output"' in merge_step["run"]
+
+        no_data_step = next(
+            step
+            for step in finalize_steps
+            if step.get("name") == "Report evaluation with no trial data"
+        )
+        assert no_data_step.get("if") == (
+            "always() && steps.merge-results.outputs.has_records == 'false'"
+        )
+
+        completeness_step = next(
+            step
+            for step in finalize_steps
+            if step.get("name") == "Completeness Gate & Issue Notification"
+        )
+        assert 'stats.get("error_rate", 0) > 0' in completeness_step["run"]
+        assert "partial_models_path" in completeness_step["run"]
+        assert 'summary["status"] = "incomplete"' in completeness_step["run"]
+
     def test_weekly_least_privilege_permissions(self) -> None:
         """Enforce least privilege: evaluation=read, finalize=write, deploy=pages."""
         wf = _load_workflow("weekly.yml")
