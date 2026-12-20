@@ -394,6 +394,8 @@ jobs:
           path: downloaded-artifacts/
 
       - name: Merge results into weekly run directory
+        id: merge-results
+        if: always()
         run: |
           mkdir -p "weekly/${{ env.WEEK }}"
           output="weekly/${{ env.WEEK }}/trials.ndjson"
@@ -409,9 +411,11 @@ jobs:
             fi
           done
           if [ ! -s "$output" ]; then
+            echo "has_records=false" >> "$GITHUB_OUTPUT"
             echo "ERROR: No trial records were uploaded by any evaluation job."
             exit 1
           fi
+          echo "has_records=true" >> "$GITHUB_OUTPUT"
           python - << 'EOF'
           import json
           from pathlib import Path
@@ -439,6 +443,16 @@ jobs:
               )
           EOF
           ls -la "weekly/${{ env.WEEK }}/"
+
+      - name: Report evaluation with no trial data
+        if: always() && steps.merge-results.outputs.has_records == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="[Incomplete Evaluation] Week ${WEEK}: no trial records"
+          body="Weekly evaluation for \`${WEEK}\` produced no trial records. The run did not publish an empty bundle; inspect the failed evaluation jobs and rerun the week after resolving the failure."
+          gh issue create --title "$title" --body "$body" --label "bug" \
+            || echo "Issue creation skipped or already logged."
 
       - name: Finalize Parquet bundle
         run: |

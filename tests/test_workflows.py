@@ -200,9 +200,21 @@ class TestWeeklyWorkflow:
             for step in finalize_steps
             if step.get("name") == "Merge results into weekly run directory"
         )
+        assert merge_step.get("id") == "merge-results"
+        assert merge_step.get("if") == "always()"
+        assert '"has_records=false" >> "$GITHUB_OUTPUT"' in merge_step["run"]
         assert "trials.ndjson.staging" in merge_step["run"]
         assert "incomplete_models.json" in merge_step["run"]
         assert 'cat "$source_file" >> "$output"' in merge_step["run"]
+
+        no_data_step = next(
+            step
+            for step in finalize_steps
+            if step.get("name") == "Report evaluation with no trial data"
+        )
+        assert no_data_step.get("if") == (
+            "always() && steps.merge-results.outputs.has_records == 'false'"
+        )
 
         completeness_step = next(
             step
